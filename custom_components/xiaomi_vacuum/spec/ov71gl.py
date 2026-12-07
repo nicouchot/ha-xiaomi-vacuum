@@ -99,9 +99,15 @@ OV71GL = replace(
     actions=_ACTIONS,
     status=_STATUS,
     property_mapping={
-        name: binding
-        for name, binding in D109GL.property_mapping.items()
-        if name is not Property.USER_DEFINE_SWEEP_CONFIG and name not in _DOCK_SETTINGS
+        **{
+            name: binding
+            for name, binding in D109GL.property_mapping.items()
+            if name is not Property.USER_DEFINE_SWEEP_CONFIG
+            and name not in _DOCK_SETTINGS
+        },
+        # CAPTURE BUILD: read the trajectory object and live position.
+        Property.TRAJECTORY_OBJ_NAME: {"siid": 10, "piid": 2},
+        Property.VACUUM_POSITION: {"siid": 10, "piid": 4},
     },
     mop_wash_frequencies={},
     mop_wash_area_intervals={},

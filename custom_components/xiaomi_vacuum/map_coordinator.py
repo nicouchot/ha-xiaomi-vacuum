@@ -5,15 +5,19 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import time
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from xiaomi_vacuum_sdk import MapRenderer, RenderOptions
+from xiaomi_vacuum_sdk.map.blob_decryptor import BlobDecryptor
 
 from .cloud import XiaomiCloudAuthError
 from .const import DOMAIN, LOGGER
+from .spec import CleaningJobSignal
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -28,6 +32,10 @@ if TYPE_CHECKING:
     )
 
 MAP_UPDATE_INTERVAL = timedelta(seconds=60)
+# CAPTURE BUILD: poll faster while a job runs, record every payload.
+CAPTURE_INTERVAL = timedelta(seconds=10)
+CAPTURE_DIR = "xiaomi_vacuum_capture"
+CAPTURE_MAX_FILES = 1500
 MAP_STORAGE_VERSION = 1
 
 
@@ -91,6 +99,84 @@ class XiaomiVacuumMapCoordinator(DataUpdateCoordinator["RenderedMap | None"]):
         )
 
     async def _async_update_data(self) -> RenderedMap | None:
+        state = self._state_coordinator.data
+        signal = self._state_coordinator.spec.cleaning_job_signal(
+            state.get("status") if state else None,
+            state.get("task_status") if state else None,
+        )
+        self.update_interval = (
+            CAPTURE_INTERVAL
+            if signal is CleaningJobSignal.IN_PROGRESS
+            else MAP_UPDATE_INTERVAL
+        )
+        try:
+            await self._async_capture(state)
+        except Exception as exception:  # noqa: BLE001
+            LOGGER.warning("Capture failed: %s", exception)
+        return await self._async_update_map()
+
+    async def _async_capture(self, state: object) -> None:
+        """CAPTURE BUILD: save the map and trajectory payloads to /config."""
+        device = self._cloud.device
+        if not isinstance(state, dict) or device is None:
+            return
+        folder = Path(self.hass.config.path(CAPTURE_DIR))
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        record: dict[str, object] = {
+            "t": stamp,
+            "status": state.get("status"),
+            "map_obj_name": state.get("map_obj_name"),
+            "trajectory_obj_name": state.get("trajectory_obj_name"),
+            "vacuum_position": state.get("vacuum_position"),
+            "cleaning_area": state.get("cleaning_area"),
+            "cleaning_time": state.get("cleaning_time"),
+        }
+        files: list[tuple[str, bytes]] = []
+        for kind in ("map_obj_name", "trajectory_obj_name"):
+            obj = self._extract_obj_name(state.get(kind))
+            if not obj:
+                continue
+            try:
+                raw = await self._cloud.async_get_map_bytes(obj)
+            except Exception as exception:  # noqa: BLE001
+                record[f"{kind}_error"] = repr(exception)
+                continue
+            if not raw:
+                record[f"{kind}_bytes"] = 0
+                continue
+            record[f"{kind}_bytes"] = len(raw)
+            last = getattr(self, f"_capture_last_{kind}", None)
+            if raw == last:
+                record[f"{kind}_same"] = True
+                continue
+            setattr(self, f"_capture_last_{kind}", raw)
+            files.append((f"{stamp}_{kind}.bin", raw))
+            try:
+                payload = await self.hass.async_add_executor_job(
+                    BlobDecryptor().decrypt, raw, device.model, str(device.device_id)
+                )
+            except Exception as exception:  # noqa: BLE001
+                record[f"{kind}_decrypt_error"] = repr(exception)
+                continue
+            summary = {
+                key: (len(value) if isinstance(value, list | dict | str) else value)
+                for key, value in payload.items()
+            }
+            record[f"{kind}_keys"] = summary
+            files.append((f"{stamp}_{kind}.json", json.dumps(payload).encode()))
+
+        def _write() -> None:
+            folder.mkdir(exist_ok=True)
+            if len(list(folder.iterdir())) > CAPTURE_MAX_FILES:
+                return
+            for name, data in files:
+                (folder / name).write_bytes(data)
+            with (folder / "index.jsonl").open("a") as index:
+                index.write(json.dumps(record, default=str) + "\n")
+
+        await self.hass.async_add_executor_job(_write)
+
+    async def _async_update_map(self) -> RenderedMap | None:
         # State is None while the robot has been offline since startup; keep
         # serving whatever we have (possibly the disk-restored PNG).
         state = self._state_coordinator.data

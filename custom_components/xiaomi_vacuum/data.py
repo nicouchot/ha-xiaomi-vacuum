@@ -58,6 +58,8 @@ class VacuumState(TypedDict):
     room_information: NotRequired[str | None]
     last_clean_time: NotRequired[int | None]
     map_obj_name: NotRequired[str | None]
+    trajectory_obj_name: NotRequired[str | None]
+    vacuum_position: NotRequired[str | None]
     sweep_route: NotRequired[int | None]
     obstacle_avoidance_strategy: NotRequired[int | None]
     battery_level: NotRequired[int | None]
